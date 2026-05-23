@@ -1,0 +1,263 @@
+---
+title: "Caracterización del piso térmico nival en el Parque Nacional Natural Los Nevados"
+author:
+  - "Valentina Ramírez"
+  - "Jesús Flores"
+  - "Santiago Gallego"
+  - "Viviana Peña"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: false
+    theme: cosmo
+  pdf:
+    toc: true
+    number-sections: true
+    geometry: margin=2.5cm
+execute:
+  eval: false
+  echo: true
+  warning: false
+---
+
+# Introducción
+
+En este documento se presenta un flujo de trabajo computacional para la **caracterización del piso térmico nival en el Parque Nacional Natural Los Nevados**, tomando como área de estudio el edificio volcánico del **Volcán Nevado del Ruiz (Cráter Arenas)**. El análisis se basa en el **Modelo Digital de Elevación (MDE) SRTM** obtenido desde **Google Earth Engine (GEE)** y procesado localmente en los lenguajes **Python**, **R** y **Julia**.[1]
+
+El objetivo no es únicamente producir un resultado cartográfico, sino reflexionar sobre la **arquitectura del software**, el **control de sistemas de referencia de coordenadas (CRS)**, la **eficiencia computacional** y los mecanismos de **evaluación perezosa (lazy evaluation)** en el manejo de grandes archivos ráster.[2][3]
+
+---
+
+# Metodología
+
+## Adquisición y estandarización en Python
+
+En esta sección se resume el flujo de trabajo implementado en `analisis.py`, que combina el uso de la API de **Google Earth Engine**, la descarga local del MDE SRTM y su reproyección al sistema oficial de Colombia **MAGNA-SIRGAS Origen Nacional (EPSG:9377)**.[4][1]
+
+```{python}
+#| eval: false
+# Fragmento de analisis.py (Python)
+
+import os
+import ee
+import geemap
+import rioxarray as rxr
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.colors import LightSource
+
+WORKDIR = "/home/rstudio/work"
+DATADIR = os.path.join(WORKDIR, "data")
+FIGDIR = os.path.join(WORKDIR, "figs")
+os.makedirs(DATADIR, exist_ok=True)
+os.makedirs(FIGDIR, exist_ok=True)
+
+def init_ee():
+    """Inicializa la sesión de Earth Engine con el proyecto del curso."""
+    ee.Initialize(project="wide-origin-466923-d8")
+
+def get_srtm_image():
+    """Obtiene la capa SRTM (USGS/SRTMGL1_003) desde GEE."""
+    dem = ee.Image("USGS/SRTMGL1_003").select("elevation")
+    return dem
+
+def download_srtm(aoi, out_tif):
+    """Descarga el MDE SRTM recortado al área 15x15 km."""
+    dem = get_srtm_image().clip(aoi)
+    geemap.ee_export_image(
+        dem,
+        filename=out_tif,
+        scale=30,
+        region=aoi,
+        file_per_band=False,
+    )
+```
+
+El script completo se encarga además de reproyectar el ráster a **EPSG:9377**, recortar el edificio volcánico con un **bounding box** y generar el modelo de sombreado (hillshade), produciendo los archivos `srtm_nevado_clip_epsg9377.tif` y `hillshade_nevado_clip_epsg9377.tif`, junto con sus versiones PNG en la carpeta `figs/`.[2][4]
+
+### Recorte y hillshade en Python
+
+```{python}
+#| eval: false
+def clip_to_volcano_bbox(src_tif, dst_tif):
+    """Recorta el ráster al edificio volcánico usando un bounding box interno."""
+    dem = rxr.open_rasterio(src_tif, masked=True).squeeze(drop=True)
+
+    # Bounds reales en EPSG:9377
+    minx, miny, maxx, maxy = dem.rio.bounds()
+    print("Bounds EPSG:9377:", minx, miny, maxx, maxy)
+
+    # Recorte central (60% del ráster) como aproximación al edificio volcánico
+    xmin = minx + 0.2 * (maxx - minx)
+    xmax = maxx - 0.2 * (maxx - minx)
+    ymin = miny + 0.2 * (maxy - miny)
+    ymax = maxy - 0.2 * (maxy - miny)
+
+    dem_clip = dem.rio.clip_box(minx=xmin, miny=ymin, maxx=xmax, maxy=ymax)
+    dem_clip.rio.to_raster(dst_tif)
+    return dst_tif
+
+def compute_hillshade(dem_tif, out_tif, azimuth=315, altitude=45):
+    """Genera un hillshade a partir del MDE recortado."""
+    dem = rxr.open_rasterio(dem_tif, masked=True).squeeze(drop=True)
+    data = dem.values
+    ls = LightSource(azdeg=azimuth, altdeg=altitude)
+    hs = ls.hillshade(data, vert_exag=1, dx=1, dy=1)
+    # Escritura a GeoTIFF omitida por brevedad (ver analisis.py)
+```
+
+Este fragmento ilustra el control explícito del **extent** en EPSG:9377 y la generación del hillshade con parámetros de iluminación definidos, lo que posteriormente se utiliza para la interpretación geomorfológica del piso nival.
+
+---
+
+## Geoprocesamiento en R con terra
+
+El script `analisis.R` reutiliza el MDE descargado y se centra en el **geoprocesamiento local** usando la librería `terra`, que ofrece funciones nativas para reproyección, recorte y cálculo de variables derivadas como pendiente, aspecto y hillshade.[3]
+
+```{r}
+#| eval: false
+library(terra)
+
+workdir <- "/home/rstudio/work"
+datadir <- file.path(workdir, "data")
+figdir <- file.path(workdir, "figs")
+
+srtm_wgs84   <- file.path(datadir, "srtm_nevado_wgs84.tif")
+srtm_9377    <- file.path(datadir, "srtm_nevado_epsg9377_r.tif")
+
+dem_wgs84 <- rast(srtm_wgs84)
+crs(dem_wgs84) <- "EPSG:4326"
+
+dem_9377 <- project(dem_wgs84, "EPSG:9377", method = "bilinear")
+writeRaster(dem_9377, srtm_9377, overwrite = TRUE)
+
+xmin <- 4738398.54
+ymin <- 2094523.43
+xmax <- 4747424.29
+ymax <- 2103513.37
+bb <- ext(xmin, xmax, ymin, ymax)
+
+dem_clip <- crop(dem_9377, bb)
+
+slope  <- terrain(dem_clip, "slope",  unit = "radians")
+aspect <- terrain(dem_clip, "aspect", unit = "radians")
+hs <- shade(slope, aspect, angle = 45, direction = 315)
+```
+
+R y `terra` simplifican la escritura de flujos reproducibles, integrando en una misma sintaxis la reproyección, el recorte y la derivación de topografía, y permitiendo generar mapas rápidos para validación visual del resultado.
+
+---
+
+## Implementación en Julia
+
+El archivo `analisis.jl` enfatiza el control de bajo nivel al apoyarse en **GDAL** a través de `ArchGDAL.jl` para la lectura, reproyección y recorte ráster, junto con una implementación explícita del cálculo de hillshade en matrices.
+
+```{julia}
+#| eval: false
+using ArchGDAL
+
+workdir = "/home/rstudio/work"
+datadir = joinpath(workdir, "data")
+srtm_wgs84 = joinpath(datadir, "srtm_nevado_wgs84.tif")
+srtm_9377  = joinpath(datadir, "srtm_nevado_epsg9377_jl.tif")
+
+function reproject_with_gdalwarp(src::String, dst::String, target_crs::String)
+    cmd = `gdalwarp -t_srs $target_crs -r bilinear $src $dst`
+    run(cmd)
+end
+
+reproject_with_gdalwarp(srtm_wgs84, srtm_9377, "EPSG:9377")
+
+xmin = 4738398.54
+ymin = 2094523.43
+xmax = 4747424.29
+ymax = 2103513.37
+cmd_clip = `gdalwarp -te $xmin $ymin $xmax $ymax $srtm_9377 $(joinpath(datadir, "srtm_nevado_clip_epsg9377_jl.tif"))`
+run(cmd_clip)
+```
+
+Julia permite implementar algoritmos personalizados con rendimiento cercano a C, lo que la hace atractiva cuando se requiere optimización fina de procesos de geoprocesamiento ráster.
+
+---
+
+# Geoprocesamiento local
+
+El flujo completo de geoprocesamiento comprende:
+
+- **Recorte (Clip)**: Del área 15×15 km alrededor del cráter Arenas se define un **bounding box** más ajustado al edificio volcánico, con coordenadas en el CRS **EPSG:9377**, que se utiliza para recortar el MDE y focalizar el análisis en la topografía relevante.[4][2]
+- **Topografía derivada y hillshade**: A partir del MDE reproyectado, se calcula el **modelo de sombreado (hillshade)** con azimut 315° y altitud solar 45°, resaltando las formas del relieve y facilitando la interpretación visual del piso nival.[3]
+
+```{python}
+#| eval: false
+# Pseudocódigo de geoprocesamiento local
+# 1) Leer MDE reproyectado en EPSG:9377
+# 2) Definir bounding box del edificio volcánico
+# 3) Aplicar clip (crop/clip_box)
+# 4) Calcular hillshade (slope/aspect o gradiente)
+# 5) Exportar resultados (GeoTIFF + PNG)
+```
+
+La combinación de recorte y hillshade permite caracterizar espacialmente el piso térmico nival al resaltar las zonas de mayor altitud y su distribución en el relieve del Nevado del Ruiz.
+
+---
+
+# Resultados cartográficos
+
+Los resultados numéricos del flujo descrito se materializan en los archivos:
+
+- `data/srtm_nevado_clip_epsg9377.tif`
+- `data/hillshade_nevado_clip_epsg9377.tif`
+- `figs/mde_nevado_9377_clip.png`
+- `figs/hillshade_nevado_9377_clip.png`
+
+```{.markdown}
+Figura 1. MDE Nevado del Ruiz reproyectado a EPSG:9377 y recortado al edificio volcánico (figs/mde_nevado_9377_clip.png).
+
+Figura 2. Hillshade del Nevado del Ruiz en EPSG:9377 con azimut 315° y altitud 45° (figs/hillshade_nevado_9377_clip.png).
+```
+
+![MDE Nevado del Ruiz reproyectado y recortado](figs/mde_nevado_9377_clip.png)
+
+![Hillshade del Nevado del Ruiz](figs/hillshade_nevado_9377_clip.png)
+
+En la Figura 1 se aprecia el patrón altitudinal del edificio volcánico bajo el sistema **MAGNA-SIRGAS Origen Nacional**, lo que permite interpretar la distribución del piso térmico nival con unidades de distancia coherentes con la cartografía oficial. La Figura 2 resalta laderas, crestas y depresiones, facilitando la identificación de las zonas de mayor acumulación nival y su relación con la morfología del relieve.[3][4]
+
+---
+
+# Preguntas teóricas y reflexión argumentativa
+
+## Sobre el control de CRS
+
+Es un error metodológico crítico realizar **álgebra de mapas** combinando una banda verde en **WGS84 geográfico** con una banda NIR en **MAGNA-SIRGAS plano** porque, aunque visualmente parezcan cubrir la misma región de Colombia, las coordenadas subyacentes representan espacios distintos. Las operaciones de suma, resta o cociente entre ráster asumen que cada celda de una banda corresponde **exactamente** a la misma ubicación física que la celda homóloga de la otra banda; si los CRS difieren, hay desplazamientos, deformaciones y cambios de escala que invalidan esa correspondencia espacial.[4]
+
+En la práctica, esto implica que un valor de reflectancia en una celda de la banda verde puede estar siendo combinado con un valor NIR que pertenece a otro lugar, lo que distorsiona completamente índices espectrales, umbrales y clasificaciones derivados. Además, el uso de CRS diferentes impide garantizar consistencia en la resolución, el tamaño de píxel y la forma de la malla, lo que introduce errores sistemáticos difíciles de detectar visualmente pero críticos para análisis cuantitativos y comparaciones temporales.
+
+## Sobre la eficiencia de ejecución (vectorización vs bucles)
+
+El cálculo de índices espectrales mediante **álgebra vectorizada** sobre matrices (por ejemplo, con `numpy` en Python o con operaciones sobre `SpatRaster` en R) suele finalizar en milisegundos porque delega la mayor parte del trabajo a rutinas compiladas en C/Fortran optimizadas para operaciones en bloque y uso eficiente de caché. Estas implementaciones aprovechan instrucciones de vectorización a nivel de CPU (SIMD), procesamiento en paralelo y bibliotecas numéricas de bajo nivel que operan sobre grandes bloques de memoria contigua.[2][3]
+
+En contraste, implementar manualmente el mismo cálculo con bucles `for` que recorren fila por fila y columna por columna la escena completa del Nevado del Ruiz introduce un **overhead interpretado** en cada iteración, rompiendo la localización espacial en memoria y desperdiciando optimizaciones de la biblioteca numérica. En escenas de millones de píxeles, esta diferencia de enfoque se traduce en tiempos de ejecución que pueden pasar de milisegundos a varios minutos, aumentando además el riesgo de errores de indexación y dificultando la lectura del código.
+
+## Sobre librerías y memoria (Lazy Evaluation)
+
+Tanto en **Python** (con `rioxarray` y `xarray`) como en **R** (con `terra`), existe un mecanismo que permite extraer recortes espaciales de archivos ráster masivos sin cargar el archivo completo en RAM, basado en la gestión de **ventanas de lectura (windowed IO)**, punteros y buffers. En lugar de cargar toda la matriz de datos, estas librerías mantienen una referencia al archivo en disco y sólo leen a memoria las porciones (tiles o bloques) necesarias para la operación solicitada, como un clip por bounding box o una estadística zonal.[2][3]
+
+Este patrón de **evaluación perezosa (lazy evaluation)** significa que muchas operaciones se definen de forma diferida y sólo se materializan cuando es imprescindible, por ejemplo al escribir un nuevo archivo o al forzar la lectura de los valores en una estructura densa. De esta forma, es posible trabajar con mosaicos continentales o stacks temporales de alta resolución en equipos con memoria limitada, siempre y cuando el diseño del flujo de trabajo respete este modelo de acceso bloqueado y evite convertir el ráster completo en un array en memoria.
+
+---
+
+# Comparación entre Python, R y Julia para programación SIG
+
+Desde la perspectiva de la **programación SIG**, Python ofrece un ecosistema maduro para interacción con GEE (`earthengine-api`, `geemap`) y una integración fluida con herramientas de reproyección y análisis de ráster como `rioxarray` y `rasterio`, lo que lo convierte en una buena opción para construir pipelines de adquisición y preprocesamiento escalables. R, por su parte, se destaca por la expresividad de `terra`, que unifica operaciones vectoriales y ráster bajo una sintaxis coherente, ideal para el análisis estadístico posterior y la documentación reproducible.[5][3][2]
+
+Julia aporta la posibilidad de implementar algoritmos de geoprocesamiento con un control muy fino sobre la memoria y el rendimiento, apoyándose en GDAL a través de `ArchGDAL.jl` y permitiendo aproximarse a la velocidad de C sin sacrificar legibilidad. En este ejercicio, la comparación muestra que, aunque los tres lenguajes pueden resolver el problema, la elección depende del equilibrio entre ecosistema, reproducibilidad, integración con plataformas como GEE y necesidad de optimización extrema.
+
+---
+
+# Conclusiones
+
+En este ejercicio se integró la **adquisición remota de datos** en Google Earth Engine con el **geoprocesamiento local** en tres lenguajes diferentes, destacando la importancia del **control estricto de CRS** para garantizar la validez del álgebra de mapas y el cálculo de índices derivados. La experiencia permitió evidenciar que la **vectorización** y el uso de bibliotecas numéricas optimizadas son esenciales para mantener tiempos de ejecución razonables cuando se trabaja con escenas ráster de gran tamaño.[1][3][4][2]
+
+Finalmente, el análisis de los mecanismos de **lazy evaluation** y gestión de memoria en `rioxarray` y `terra` puso de relieve la relevancia de diseñar flujos de trabajo que lean datos de forma incremental, evitando cargar innecesariamente archivos masivos en RAM. Esta perspectiva es crucial para escalar análisis SIG en contextos de investigación aplicada en agricultura, manejo de recursos naturales y monitoreo de ecosistemas de alta montaña.[3][2]
